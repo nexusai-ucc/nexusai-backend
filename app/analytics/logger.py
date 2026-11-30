@@ -77,15 +77,21 @@ def log_moderation_block(
     `user_id` es opcional: algunos endpoints (p. ej. forums.suggest_reply) no
     reciben el user_id del alumno en el payload.
 
+    Con source="fail_closed" el mensaje se rechazó porque falló la moderación,
+    no por su contenido: se registra como falla y no como bloqueo (DEF-11).
+
     No persiste en DB: es un evento de seguridad, no una interacción exitosa,
     y no requiere una migración de schema para un piloto. Si más adelante se
     necesita un dashboard de estos eventos, agregar una tabla dedicada
     (ver InteractionLog) en vez de forzarlo en el modelo actual.
     """
+    unavailable = source == "fail_closed"
     logger.info(
         json.dumps(
             {
-                "event": "content_moderation_blocked",
+                "event": "content_moderation_unavailable"
+                if unavailable
+                else "content_moderation_blocked",
                 "endpoint": endpoint,
                 "course_id": course_id,
                 "user_id_hash": hash_user_id(user_id) if user_id is not None else None,
@@ -96,11 +102,12 @@ def log_moderation_block(
         )
     )
     # Registro de consumo (COST-01): el bloqueo queda como fila con status
-    # "blocked", así se puede contar junto con el resto del uso del curso.
+    # "blocked" (o "error" si falló la moderación), así se puede contar junto
+    # con el resto del uso del curso.
     schedule_usage(
         UsageRecord(
             kind="moderation",
-            status="blocked",
+            status="error" if unavailable else "blocked",
             feature=endpoint,
             course_id=course_id,
             user_id=user_id,

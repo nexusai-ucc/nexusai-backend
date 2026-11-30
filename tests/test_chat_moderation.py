@@ -311,3 +311,95 @@ async def test_messages_passes_visible_cmids_to_the_retriever(client, mock_llm):
     assert response.status_code == 200
     retrieve.assert_awaited_once()
     assert retrieve.await_args.kwargs["visible_cmids"] == [101]
+
+
+# ─────────────────────────────────────────────────────────────
+# DEF-11 (#722): /messages y /stream se comportan igual
+# ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("endpoint", ["messages", "stream"])
+async def test_def11_llm_blocks_what_openai_did_not_flag(
+    client, mock_db, mock_embeddings, mock_llm, endpoint
+):
+    openai_reply = MagicMock()
+    openai_reply.json.return_value = {"results": [{"flagged": False}]}
+    mock_llm.chat_completion.return_value = MagicMock(
+        text='{"flagged": true, "categories": ["insulto"]}', total_tokens=20
+    )
+
+    with (
+        patch(
+            "app.shared.moderation.get_settings",
+            return_value=_fake_settings(moderation_api_key="test-key"),
+        ),
+        patch(
+            "app.shared.moderation.httpx.AsyncClient",
+            return_value=MagicMock(
+                __aenter__=AsyncMock(
+                    return_value=MagicMock(post=AsyncMock(return_value=openai_reply))
+                ),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+        patch(
+            "app.chat.router.record_moderation_failure_and_maybe_alert",
+            new=AsyncMock(),
+        ) as alert,
+    ):
+        response = await client.post(f"/api/v1/chat/{endpoint}", json=_PAYLOAD)
+
+    assert response.status_code == 400
+    assert response.headers["X-NexusAI-Moderation"] == "content_blocked"
+    # Tiene que seguir siendo texto: es lo que muestran los plugins instalados.
+    assert isinstance(response.json()["detail"], str)
+    # Solo se llamó al clasificador, no al modelo que responde.
+    assert mock_llm.chat_completion.await_count == 1
+    mock_llm.chat_stream.assert_not_called()
+    mock_embeddings.embed.assert_not_called()
+    mock_db.add.assert_not_called()
+    alert.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ["messages", "stream"])
+async def test_def11_failed_moderation_is_not_reported_as_blocked_content(
+    client, mock_llm, endpoint
+):
+    mock_llm.chat_completion.side_effect = Exception("proveedor caído")
+
+    with (
+        patch(
+            "app.shared.moderation.get_settings",
+            return_value=_fake_settings(moderation_fail_open=False),
+        ),
+        patch(
+            "app.chat.router.record_moderation_failure_and_maybe_alert",
+            new=AsyncMock(),
+        ) as alert,
+    ):
+        response = await client.post(f"/api/v1/chat/{endpoint}", json=_PAYLOAD)
+
+    assert response.status_code == 400
+    assert response.headers["X-NexusAI-Moderation"] == "moderation_unavailable"
+    assert isinstance(response.json()["detail"], str)
+    alert.assert_awaited_once()
+    assert alert.await_args.kwargs == {"endpoint": endpoint, "source": "fail_closed"}
+
+
+async def test_def11_fail_open_lets_the_message_through_and_alerts(client, mock_llm):
+    mock_llm.chat_completion.side_effect = [
+        Exception("proveedor caído"),
+        MagicMock(text="ok", prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    ]
+
+    with (
+        patch("app.shared.moderation.get_settings", return_value=_fake_settings()),
+        patch(
+            "app.chat.router.record_moderation_failure_and_maybe_alert",
+            new=AsyncMock(),
+        ) as alert,
+    ):
+        response = await client.post("/api/v1/chat/messages", json=_PAYLOAD)
+
+    assert response.status_code == 200
+    assert alert.await_args.kwargs == {"endpoint": "messages", "source": "fail_open"}

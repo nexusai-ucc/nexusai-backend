@@ -128,3 +128,35 @@ async def record_llm_slow_and_maybe_alert(
             f"Último endpoint: {endpoint} ({latency_ms:.0f}ms)."
         ),
     )
+
+
+async def record_moderation_failure_and_maybe_alert(
+    redis: redis_async.Redis,
+    *,
+    endpoint: str,
+    source: str,
+) -> bool:
+    """Cuenta una falla de la moderación del chat y alerta si se superó el
+    umbral (el mismo de las fallas del LLM) — DEF-11.
+
+    Hace falta una alerta propia porque con MODERATION_FAIL_OPEN=true el chat
+    responde igual: sin esto, los mensajes pasan sin moderar y nadie se entera.
+    """
+    settings = get_settings()
+    effect = (
+        "Los mensajes pasan SIN moderar"
+        if source == "fail_open"
+        else "Los mensajes se rechazan"
+    )
+    return await record_event_and_maybe_alert(
+        redis,
+        key_prefix=f"nexusai:alerts:moderation_failure:{settings.llm_failure_window_sec}",
+        window_sec=settings.llm_failure_window_sec,
+        threshold=settings.llm_failure_threshold,
+        title="🔴 NexusAI: la moderación del chat está fallando",
+        message=(
+            f"{settings.llm_failure_threshold}+ fallas de la moderación en los últimos "
+            f"{settings.llm_failure_window_sec}s. {effect}. Último endpoint: {endpoint}. "
+            "El error está en el log nexusai.moderation."
+        ),
+    )

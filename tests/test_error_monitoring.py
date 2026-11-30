@@ -9,6 +9,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
+import pytest
 
 from app.shared import error_monitoring
 
@@ -149,3 +150,23 @@ async def test_llm_latency_above_threshold_is_counted():
     mock_record.assert_awaited_once()
     _, kwargs = mock_record.call_args
     assert kwargs["key_prefix"].startswith("nexusai:alerts:llm_slow:")
+
+
+@pytest.mark.parametrize(
+    "source, effect", [("fail_open", "SIN moderar"), ("fail_closed", "se rechazan")]
+)
+async def test_def11_moderation_failure_alert_says_what_happens_to_messages(
+    source, effect
+):
+    from app.shared.error_monitoring import record_moderation_failure_and_maybe_alert
+
+    with patch(
+        "app.shared.error_monitoring.record_event_and_maybe_alert",
+        new=AsyncMock(return_value=True),
+    ) as track:
+        await record_moderation_failure_and_maybe_alert(
+            AsyncMock(), endpoint="stream", source=source
+        )
+
+    assert "moderation_failure" in track.await_args.kwargs["key_prefix"]
+    assert effect in track.await_args.kwargs["message"]

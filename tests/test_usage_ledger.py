@@ -484,3 +484,19 @@ def test_verify_hmac_binds_usage_context(fake_redis):
         "user_id": 11,
         "role": "teacher",
     }
+
+
+@pytest.mark.parametrize(
+    "source, status", [("llm_fallback", "blocked"), ("fail_closed", "error")]
+)
+def test_def11_failed_moderation_is_not_counted_as_a_block(source, status):
+    with patch("app.analytics.logger.schedule_usage") as schedule:
+        log_moderation_block(
+            endpoint="chat.stream",
+            course_id=1,
+            user_id=7,
+            source=source,
+            categories=[],
+        )
+
+    assert schedule.call_args.args[0].status == status

@@ -70,8 +70,9 @@ from app.shared.language import resolve_language, ui_language, with_language_dir
 from app.shared.error_monitoring import (
     record_llm_failure_and_maybe_alert,
     record_llm_slow_and_maybe_alert,
+    record_moderation_failure_and_maybe_alert,
 )
-from app.shared.moderation import moderate_text
+from app.shared.moderation import MODERATION_HEADER, moderate_text
 from app.shared.rate_limit import check_rate_limit
 from app.shared.visibility import enforce_visible_cmids
 from app.shared.usage_ledger import collected_calls
@@ -442,7 +443,12 @@ async def messages(
         # La moderación no depende nunca de un modelo que eligió el usuario.
         llm=llm.institutional(),
         language=resolve_language(request, payload.question),
+        block_insults=True,
     )
+    if moderation.failed:
+        await record_moderation_failure_and_maybe_alert(
+            redis, endpoint="messages", source=moderation.source
+        )
     if moderation.tokens_used:
         # moderate_text puede llamar al LLM (fallback sin MODERATION_API_KEY
         # configurada, el default del MVP) — ese costo es real y se conoce
@@ -493,7 +499,9 @@ async def messages(
             actual_tokens=0,
         )
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=moderation.blocked_message
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=moderation.blocked_message,
+            headers={MODERATION_HEADER: moderation.code},
         )
 
     # DATA-04: con `history` la conversación vive en Moodle y acá no se guarda nada.
@@ -840,7 +848,12 @@ async def messages_stream(
         # La moderación no depende nunca de un modelo que eligió el usuario.
         llm=llm.institutional(),
         language=resolve_language(request, payload.question),
+        block_insults=True,
     )
+    if moderation.failed:
+        await record_moderation_failure_and_maybe_alert(
+            redis, endpoint="stream", source=moderation.source
+        )
     if moderation.tokens_used:
         await finalize_token_usage(
             user_id=payload.user_id,
@@ -886,7 +899,9 @@ async def messages_stream(
             actual_tokens=0,
         )
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=moderation.blocked_message
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=moderation.blocked_message,
+            headers={MODERATION_HEADER: moderation.code},
         )
 
     is_multicourse = bool(payload.course_ids and len(payload.course_ids) > 1)
