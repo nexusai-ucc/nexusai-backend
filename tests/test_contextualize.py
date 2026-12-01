@@ -19,6 +19,7 @@ _HISTORY = [
 
 def _llm(text: str, **kwargs) -> AsyncMock:
     llm = AsyncMock(spec=LLMProvider)
+    llm.is_user_only = False
     llm.chat_completion.return_value = CompletionResult(
         text=text, total_tokens=50, **kwargs
     )
@@ -73,7 +74,19 @@ async def test_slow_llm_keeps_the_original():
     llm.chat_completion.side_effect = slow
     with patch("app.chat.contextualize._TIMEOUT_SEC", 0.01):
         result = await contextualize_question("explicamelo mejor", _HISTORY, llm)
-    assert (result.standalone, result.tokens_used) == (None, 0)
+    assert result.standalone is None
+    assert result.failed is True
+    # El proveedor puede cobrar el pedido cortado: se estima su entrada.
+    assert result.tokens_used > 100
+
+
+async def test_slow_user_key_costs_nothing():
+    """BYOK: lo paga el usuario, no cuenta contra su límite."""
+    llm = _llm("")
+    llm.is_user_only = True
+    llm.chat_completion.side_effect = asyncio.TimeoutError
+    result = await contextualize_question("explicamelo mejor", _HISTORY, llm)
+    assert (result.tokens_used, result.failed) == (0, True)
 
 
 async def test_sends_only_the_recent_history_cropped_and_as_data():

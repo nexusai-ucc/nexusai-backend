@@ -101,6 +101,33 @@ async def record_llm_failure_and_maybe_alert(
     )
 
 
+async def record_context_failure_and_maybe_alert(
+    redis: redis_async.Redis,
+    *,
+    endpoint: str,
+) -> bool:
+    """Cuenta una falla al armar la pregunta con contexto y alerta si se superó
+    el umbral (el mismo de las fallas del LLM) — ASIST-07.
+
+    Hace falta una alerta propia porque el chat responde igual: sin esto, los
+    seguimientos se buscan sin contexto y nadie se entera.
+    """
+    settings = get_settings()
+    return await record_event_and_maybe_alert(
+        redis,
+        key_prefix=f"nexusai:alerts:context_failure:{settings.llm_failure_window_sec}",
+        window_sec=settings.llm_failure_window_sec,
+        threshold=settings.llm_failure_threshold,
+        title="🟡 NexusAI: el chat está buscando sin contexto",
+        message=(
+            f"{settings.llm_failure_threshold}+ fallas al armar la pregunta con "
+            f"contexto en los últimos {settings.llm_failure_window_sec}s. El chat "
+            "responde, pero busca el material solo con el último mensaje. Último "
+            f"endpoint: {endpoint}. El tipo de error está en el log nexusai.chat."
+        ),
+    )
+
+
 async def record_llm_slow_and_maybe_alert(
     redis: redis_async.Redis,
     *,

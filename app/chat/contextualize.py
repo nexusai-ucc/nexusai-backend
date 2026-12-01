@@ -23,6 +23,7 @@ from typing import Optional, Sequence
 
 from app.providers.llm import LLMProvider
 from app.shared.llm_json import parse_json_object
+from app.shared.token_budget import estimate_tokens_for_messages
 from app.shared.usage_ledger import usage_scope
 
 logger = logging.getLogger("nexusai.chat")
@@ -66,11 +67,14 @@ class ContextualQuestion:
     """Resultado de contextualizar un mensaje.
 
     `standalone` es None cuando hay que usar el mensaje original. `tokens_used`
-    es lo que costó la llamada, aunque su resultado no se haya podido usar.
+    es lo que costó la llamada, aunque su resultado no se haya podido usar; si
+    se cortó por tiempo, es una estimación de la entrada. `failed` indica que la
+    llamada falló, para poder alertar: el chat sigue y, si no, nadie se entera.
     """
 
     standalone: Optional[str] = None
     tokens_used: int = 0
+    failed: bool = False
 
 
 def _payload(question: str, history: Sequence[dict[str, str]]) -> str:
@@ -96,15 +100,16 @@ async def contextualize_question(
     if not history:
         return ContextualQuestion()
 
+    messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": _payload(question, history)},
+    ]
     tokens_used = 0
     try:
         with usage_scope("context"):
             result = await asyncio.wait_for(
                 llm.chat_completion(
-                    [
-                        {"role": "system", "content": _SYSTEM_PROMPT},
-                        {"role": "user", "content": _payload(question, history)},
-                    ],
+                    messages,
                     response_format={"type": "json_object"},
                     temperature=0.0,
                 ),
@@ -114,12 +119,15 @@ async def contextualize_question(
         tokens_used = 0 if result.byok else result.total_tokens
         parsed = parse_json_object(result.text)
     except Exception as exc:
+        if isinstance(exc, asyncio.TimeoutError) and not llm.is_user_only:
+            # El proveedor puede cobrar un pedido cortado y no informa los tokens.
+            tokens_used = estimate_tokens_for_messages(messages)
         # Sin el texto: es contenido del alumno.
         logger.warning(
             "No se pudo armar la pregunta con contexto, se usa la original: %s",
             type(exc).__name__,
         )
-        return ContextualQuestion(tokens_used=tokens_used)
+        return ContextualQuestion(tokens_used=tokens_used, failed=True)
 
     standalone = parsed.get("question")
     if parsed.get("depends_on_context") is not True or not isinstance(standalone, str):

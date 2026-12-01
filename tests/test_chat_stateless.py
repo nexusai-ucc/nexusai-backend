@@ -438,10 +438,17 @@ async def test_failed_rewrite_searches_with_the_original_message(client, mock_ll
         _answer(), context=RuntimeError("proveedor caído")
     )
     retrieve = AsyncMock(return_value=[])
-    with patch("app.chat.router.retrieve_context", new=retrieve):
+    alert = AsyncMock()
+    with (
+        patch("app.chat.router.retrieve_context", new=retrieve),
+        patch("app.chat.router.record_context_failure_and_maybe_alert", new=alert),
+    ):
         response = await client.post("/api/v1/chat/messages", json=_FOLLOWUP)
 
     assert response.status_code == 200
+    # El chat responde igual: la alerta es la única forma de enterarse.
+    alert.assert_awaited_once()
+    assert alert.await_args.kwargs == {"endpoint": "messages"}
     assert retrieve.await_args.kwargs["question"] == "explicamelo mejor"
     assert response.json()["standalone_question"] is None
 

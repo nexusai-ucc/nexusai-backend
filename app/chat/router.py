@@ -70,6 +70,7 @@ from app.providers.user_llm import UserLLMError, find_user_llm_error
 from app.shared.config import get_settings
 from app.shared.language import resolve_language, ui_language, with_language_directive
 from app.shared.error_monitoring import (
+    record_context_failure_and_maybe_alert,
     record_llm_failure_and_maybe_alert,
     record_llm_slow_and_maybe_alert,
 )
@@ -262,7 +263,11 @@ def _start_contextualize(
 async def _cancel_contextualize(
     task: Optional[asyncio.Task[ContextualQuestion]],
 ) -> int:
-    """Corta la tarea de un mensaje bloqueado. Devuelve los tokens ya gastados."""
+    """Corta la tarea de un mensaje bloqueado.
+
+    Devuelve los tokens gastados si ya había terminado. De una llamada cortada
+    no se sabe el costo, y no se le cobra al usuario.
+    """
     if task is None:
         return 0
     if not task.done():
@@ -277,6 +282,7 @@ async def _finish_contextualize(
     payload: ChatRequest,
     llm: LLMProvider,
     redis: redis_async.Redis,
+    endpoint: str,
 ) -> Optional[str]:
     """La pregunta completa de un mensaje ya moderado, o None para usar el original."""
     if task is not None:
@@ -285,6 +291,9 @@ async def _finish_contextualize(
         result = await contextualize_question(
             payload.question, _history_for_llm(payload), llm
         )
+    if result.failed and not llm.is_user_only:
+        # Una falla de la key del usuario (BYOK) es problema suyo, no de la facultad.
+        await record_context_failure_and_maybe_alert(redis, endpoint=endpoint)
     await _charge_tokens(payload, redis, result.tokens_used)
     return result.standalone
 
@@ -502,7 +511,8 @@ async def messages(
         request=request, payload=payload, redis=redis, llm=llm
     )
 
-    # ASIST-07: en paralelo con la moderación, para no sumar espera.
+    # ASIST-07: en paralelo con la moderación, para no sumar espera. Puede gastar
+    # tokens aunque el mensaje se bloquee, pero su resultado no se usa.
     context_task = _start_contextualize(payload, llm)
 
     # ----- Moderación de contenido — antes de cualquier escritura o gasto de
@@ -568,7 +578,11 @@ async def messages(
         )
 
     standalone_question = await _finish_contextualize(
-        task=context_task, payload=payload, llm=llm, redis=redis
+        task=context_task,
+        payload=payload,
+        llm=llm,
+        redis=redis,
+        endpoint="messages",
     )
     search_question = standalone_question or payload.question
 
@@ -911,7 +925,8 @@ async def messages_stream(
         request=request, payload=payload, redis=redis, llm=llm
     )
 
-    # ASIST-07: en paralelo con la moderación, para no sumar espera.
+    # ASIST-07: en paralelo con la moderación, para no sumar espera. Puede gastar
+    # tokens aunque el mensaje se bloquee, pero su resultado no se usa.
     context_task = _start_contextualize(payload, llm)
 
     # ----- Moderación de contenido — antes de abrir el stream (que ya
@@ -972,7 +987,11 @@ async def messages_stream(
         )
 
     standalone_question = await _finish_contextualize(
-        task=context_task, payload=payload, llm=llm, redis=redis
+        task=context_task,
+        payload=payload,
+        llm=llm,
+        redis=redis,
+        endpoint="stream",
     )
     search_question = standalone_question or payload.question
 
