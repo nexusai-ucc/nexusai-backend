@@ -10,8 +10,10 @@ resto).
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -46,6 +48,29 @@ _PAYLOAD = {
 }
 
 _NOT_FLAGGED = CompletionResult(text='{"flagged": false, "categories": []}')
+
+
+_SELF_CONTAINED = CompletionResult(text='{"depends_on_context": false, "question": ""}')
+
+
+def _replies(
+    answer: CompletionResult,
+    *,
+    moderation: CompletionResult = _NOT_FLAGGED,
+    context: CompletionResult | Exception = _SELF_CONTAINED,
+):
+    """Doble del LLM que responde según qué llamada es, no según el orden: la
+    moderación y la pregunta con contexto corren en paralelo."""
+
+    async def reply(messages, **_kwargs):
+        system = messages[0]["content"]
+        if "`historial`" in system:
+            if isinstance(context, Exception):
+                raise context
+            return context
+        return moderation if '"flagged"' in system else answer
+
+    return reply
 
 
 def _answer(text: str = "La respuesta es Bayes.") -> CompletionResult:
@@ -121,7 +146,7 @@ async def client(mock_db, mock_embeddings, mock_llm, mock_redis):
 async def test_stateless_messages_saves_nothing_and_returns_what_moodle_stores(
     client, mock_db, mock_llm, mock_embeddings
 ):
-    mock_llm.chat_completion.side_effect = [_NOT_FLAGGED, _answer()]
+    mock_llm.chat_completion.side_effect = _replies(_answer())
     with patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[])):
         response = await client.post("/api/v1/chat/messages", json=_PAYLOAD)
 
@@ -150,11 +175,11 @@ async def test_stateless_messages_saves_nothing_and_returns_what_moodle_stores(
 
 
 async def test_stateless_messages_sends_moodle_history_to_the_llm(client, mock_llm):
-    mock_llm.chat_completion.side_effect = [_NOT_FLAGGED, _answer()]
+    mock_llm.chat_completion.side_effect = _replies(_answer())
     with patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[])):
         await client.post("/api/v1/chat/messages", json=_PAYLOAD)
 
-    sent = mock_llm.chat_completion.await_args_list[1].args[0]
+    sent = mock_llm.chat_completion.await_args_list[-1].args[0]
     roles_and_text = [(m["role"], m["content"]) for m in sent[1:]]
     assert roles_and_text[:2] == [
         ("user", "Hola"),
@@ -175,7 +200,7 @@ async def test_a_good_answer_is_not_a_gap_and_has_no_embedding(
         chunk_index=0,
         course_id=1,
     )
-    mock_llm.chat_completion.side_effect = [_NOT_FLAGGED, _answer()]
+    mock_llm.chat_completion.side_effect = _replies(_answer())
     with (
         patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[chunk])),
         patch("app.chat.router.format_context_for_prompt", return_value="ctx"),
@@ -318,8 +343,8 @@ async def test_messages_releases_the_db_connection_before_calling_the_llm(
     with patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[])):
         response = await client.post("/api/v1/chat/messages", json=_PAYLOAD)
 
-    # Assert: la llamada de la respuesta (la segunda; la primera es la
-    # moderación) ocurre con la conexión ya liberada.
+    # Assert: la llamada de la respuesta (la última, después de la
+    # moderación y de la pregunta con contexto) ocurre con la conexión ya liberada.
     assert response.status_code == 200
     assert seen[-1] >= 1
     mock_db.add.assert_not_called()
@@ -365,3 +390,171 @@ def test_require_session_rejects_a_missing_session():
     # Act / Assert.
     with pytest.raises(RuntimeError, match="sin sesión"):
         _require_session(None, None)
+
+
+# ─────────────────────────────────────────────────────────────
+# ASIST-07: mensajes que dependen de la conversación
+# ─────────────────────────────────────────────────────────────
+
+_FOLLOWUP = {**_PAYLOAD, "question": "explicamelo mejor"}
+_STANDALONE = "¿Podés explicar mejor el teorema de Bayes?"
+
+
+def _rewritten(**kwargs) -> CompletionResult:
+    return CompletionResult(
+        text=json.dumps({"depends_on_context": True, "question": _STANDALONE}),
+        **kwargs,
+    )
+
+
+def _charged(mock_redis) -> dict[str, int]:
+    """Lo que quedó sumado a cada contador de tokens, sin las reservas devueltas."""
+    moves: dict[str, int] = {}
+    for call in mock_redis.pipeline.return_value.incrby.call_args_list:
+        key, amount = call.args
+        moves[key] = moves.get(key, 0) + amount
+    return moves
+
+
+async def test_followup_searches_with_the_standalone_question(
+    client, mock_llm, mock_embeddings
+):
+    """La búsqueda y el gap usan la pregunta completa; el LLM, la original."""
+    mock_llm.chat_completion.side_effect = _replies(_answer(), context=_rewritten())
+    retrieve = AsyncMock(return_value=[])
+    with patch("app.chat.router.retrieve_context", new=retrieve):
+        body = (await client.post("/api/v1/chat/messages", json=_FOLLOWUP)).json()
+
+    assert retrieve.await_args.kwargs["question"] == _STANDALONE
+    mock_embeddings.embed.assert_awaited_once_with(_STANDALONE)
+    assert body["standalone_question"] == _STANDALONE
+    sent = mock_llm.chat_completion.await_args_list[-1].args[0]
+    assert sent[-1]["content"].startswith("explicamelo mejor")
+    assert all(_STANDALONE not in m["content"] for m in sent)
+
+
+async def test_failed_rewrite_searches_with_the_original_message(client, mock_llm):
+    mock_llm.chat_completion.side_effect = _replies(
+        _answer(), context=RuntimeError("proveedor caído")
+    )
+    retrieve = AsyncMock(return_value=[])
+    alert = AsyncMock()
+    with (
+        patch("app.chat.router.retrieve_context", new=retrieve),
+        patch("app.chat.router.record_context_failure_and_maybe_alert", new=alert),
+    ):
+        response = await client.post("/api/v1/chat/messages", json=_FOLLOWUP)
+
+    assert response.status_code == 200
+    # El chat responde igual: la alerta es la única forma de enterarse.
+    alert.assert_awaited_once()
+    assert alert.await_args.kwargs == {"endpoint": "messages"}
+    assert retrieve.await_args.kwargs["question"] == "explicamelo mejor"
+    assert response.json()["standalone_question"] is None
+
+
+async def test_first_message_makes_no_extra_llm_call(client, mock_llm):
+    mock_llm.chat_completion.side_effect = _replies(_answer())
+    with patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[])):
+        await client.post("/api/v1/chat/messages", json={**_PAYLOAD, "history": []})
+
+    # Moderación y respuesta.
+    assert mock_llm.chat_completion.await_count == 2
+
+
+async def test_rewrite_tokens_count_towards_the_budget(client, mock_llm, mock_redis):
+    mock_llm.chat_completion.side_effect = _replies(
+        _answer(), context=_rewritten(total_tokens=70)
+    )
+    with patch("app.chat.router.retrieve_context", new=AsyncMock(return_value=[])):
+        await client.post("/api/v1/chat/messages", json=_FOLLOWUP)
+
+    # 120 de la respuesta + 70 de la reescritura, en las dos ventanas.
+    assert list(_charged(mock_redis).values()) == [190, 190]
+
+
+async def test_blocked_message_does_not_wait_for_the_rewrite(client, mock_llm):
+    """Un mensaje bloqueado corta la reescritura y nunca llega a la búsqueda."""
+    cancelled = asyncio.Event()
+
+    async def reply(messages, **_kwargs):
+        if "`historial`" in messages[0]["content"]:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        # Le da lugar a la otra tarea, como una llamada real.
+        await asyncio.sleep(0)
+        return CompletionResult(text='{"flagged": true, "categories": ["x"]}')
+
+    mock_llm.chat_completion.side_effect = reply
+    retrieve = AsyncMock(return_value=[])
+    with patch("app.chat.router.retrieve_context", new=retrieve):
+        response = await client.post("/api/v1/chat/messages", json=_FOLLOWUP)
+
+    assert response.status_code == 400
+    assert cancelled.is_set()
+    retrieve.assert_not_awaited()
+
+
+async def test_byok_rewrite_waits_for_moderation(client, mock_llm, mock_redis):
+    """Con solo la key del usuario, su proveedor no recibe nada antes de
+    moderar, y lo que gasta no cuenta contra su límite."""
+    steps: list[str] = []
+    institution = AsyncMock(spec=LLMProvider)
+
+    async def moderate(_messages, **_kwargs):
+        steps.append("moderation")
+        await asyncio.sleep(0)
+        steps.append("moderated")
+        return _NOT_FLAGGED
+
+    async def user_reply(messages, **_kwargs):
+        if "`historial`" in messages[0]["content"]:
+            steps.append("context")
+            return _rewritten(total_tokens=70, byok=True)
+        return replace(_answer(), byok=True)
+
+    institution.chat_completion.side_effect = moderate
+    mock_llm.is_user_only = True
+    mock_llm.institutional = MagicMock(return_value=institution)
+    mock_llm.chat_completion.side_effect = user_reply
+    retrieve = AsyncMock(return_value=[])
+    with patch("app.chat.router.retrieve_context", new=retrieve):
+        await client.post("/api/v1/chat/messages", json=_FOLLOWUP)
+
+    assert steps == ["moderation", "moderated", "context"]
+    assert retrieve.await_args.kwargs["question"] == _STANDALONE
+    assert all(total == 0 for total in _charged(mock_redis).values())
+
+
+async def test_stream_searches_with_the_standalone_question(
+    client, mock_db, mock_llm, mock_embeddings
+):
+    mock_llm.chat_completion.side_effect = _replies(_answer(), context=_rewritten())
+    sent: list[dict[str, str]] = []
+
+    async def fake_stream(messages, **_kwargs):
+        sent.extend(messages)
+        yield StreamToken(text="Bayes")
+
+    mock_llm.chat_completion_stream = fake_stream
+
+    @asynccontextmanager
+    async def session_factory():
+        yield mock_db
+
+    retrieve = AsyncMock(return_value=[])
+    with (
+        patch("app.chat.router.retrieve_context", new=retrieve),
+        patch("app.chat.router.get_session_factory", return_value=session_factory),
+    ):
+        response = await client.post("/api/v1/chat/stream", json=_FOLLOWUP)
+
+    done = json.loads(response.text.strip().splitlines()[-1][len("data: ") :])
+    assert done["type"] == "done"
+    assert done["standalone_question"] == _STANDALONE
+    assert retrieve.await_args.kwargs["question"] == _STANDALONE
+    mock_embeddings.embed.assert_awaited_once_with(_STANDALONE)
+    assert sent[-1]["content"].startswith("explicamelo mejor")

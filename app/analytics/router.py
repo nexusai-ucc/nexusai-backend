@@ -11,7 +11,11 @@ POST /api/v1/analytics/faq-topics
   LLM que sintetice esos grupos en temas — el conteo por tema siempre se
   recalcula en Python a partir de la asignación del LLM, nunca se confía
   en el LLM para los números (mismo principio que las sugerencias de
-  repaso de quiz/router.py).
+  repaso de quiz/router.py). Lo usan los plugins anteriores a ASIST-07.
+
+POST /api/v1/analytics/classify-messages
+  Clasifica un lote de mensajes con su contexto (ASIST-07, ver classifier.py).
+  Moodle guarda el resultado.
 """
 
 from __future__ import annotations
@@ -26,6 +30,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analytics.classifier import (
+    ClassifyRequest,
+    ClassifyResponse,
+    classify_messages,
+)
 from app.analytics.service import QuestionCount, get_top_questions
 from app.auth.hmac import verify_hmac
 from app.db.models import InteractionLog
@@ -286,3 +295,27 @@ async def faq_topics(
         total_questions=total_questions,
         topics=topics,
     )
+
+
+# ============================================================
+# Clasificación de mensajes con su contexto — ASIST-07
+# ============================================================
+
+
+@router.post("/classify-messages", response_model=ClassifyResponse)
+async def classify_messages_batch(
+    payload: ClassifyRequest,
+    _body: Annotated[bytes, Depends(verify_hmac)],
+    llm: LLMProvider = Depends(get_llm_provider),
+) -> ClassifyResponse:
+    """Clasifica un lote de mensajes. Puede devolver menos de los que recibe."""
+    try:
+        # Es una tarea del sistema: nunca usa la key propia de un usuario.
+        results = await classify_messages(payload, llm.institutional())
+    except Exception as exc:
+        logger.error("Message classification LLM call failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No se pudieron clasificar los mensajes en este momento.",
+        ) from exc
+    return ClassifyResponse(course_id=payload.course_id, results=results)
