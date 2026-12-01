@@ -110,3 +110,6 @@ class ChatResponse(BaseModel):
     gap: Optional[GapSignal] = None
     budget: Optional[dict[str, Any]] = None
     usage: Optional[List[dict[str, Any]]] = None
+    # ASIST-07: el mensaje reescrito para entenderse sin el historial. None si no
+    # hizo falta o no se pudo armar.
+    standalone_question: Optional[str] = None

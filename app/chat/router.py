@@ -19,6 +19,7 @@ app/shared/token_budget.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -34,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.logger import hash_user_id, log_interaction, log_moderation_block
 from app.auth.hmac import verify_hmac
+from app.chat.contextualize import ContextualQuestion, contextualize_question
 from app.chat.schemas import (
     ChatMetrics,
     ChatRequest,
@@ -240,6 +242,70 @@ def _history_for_llm(payload: ChatRequest) -> list[dict[str, str]]:
     return [{"role": m.role, "content": m.content} for m in payload.history or []][-10:]
 
 
+def _start_contextualize(
+    payload: ChatRequest, llm: LLMProvider
+) -> Optional[asyncio.Task[ContextualQuestion]]:
+    """Empieza a armar la pregunta completa mientras se modera (ASIST-07).
+
+    None si no hay historial. También si el usuario sigue solo con su propia key
+    (BYOK): su proveedor no puede recibir el mensaje antes de moderarlo, así que
+    en ese caso la llamada la hace `_finish_contextualize`.
+    """
+    history = _history_for_llm(payload)
+    if not history or llm.is_user_only:
+        return None
+    return asyncio.create_task(
+        contextualize_question(payload.question, history, llm.institutional())
+    )
+
+
+async def _cancel_contextualize(
+    task: Optional[asyncio.Task[ContextualQuestion]],
+) -> int:
+    """Corta la tarea de un mensaje bloqueado. Devuelve los tokens ya gastados."""
+    if task is None:
+        return 0
+    if not task.done():
+        task.cancel()
+    result = (await asyncio.gather(task, return_exceptions=True))[0]
+    return result.tokens_used if isinstance(result, ContextualQuestion) else 0
+
+
+async def _finish_contextualize(
+    *,
+    task: Optional[asyncio.Task[ContextualQuestion]],
+    payload: ChatRequest,
+    llm: LLMProvider,
+    redis: redis_async.Redis,
+) -> Optional[str]:
+    """La pregunta completa de un mensaje ya moderado, o None para usar el original."""
+    if task is not None:
+        result = await task
+    else:
+        result = await contextualize_question(
+            payload.question, _history_for_llm(payload), llm
+        )
+    await _charge_tokens(payload, redis, result.tokens_used)
+    return result.standalone
+
+
+async def _charge_tokens(
+    payload: ChatRequest, redis: redis_async.Redis, tokens: int
+) -> None:
+    """Suma al límite del usuario un consumo ya conocido, sin reserva previa."""
+    if not tokens:
+        return
+    for window_sec in (3600, 86400):
+        await finalize_token_usage(
+            user_id=payload.user_id,
+            is_teacher=payload.is_teacher,
+            redis=redis,
+            window_sec=window_sec,
+            reserved_tokens=0,
+            actual_tokens=tokens,
+        )
+
+
 def _require_session(
     session: Optional[ChatSession], user_message: Optional[Message]
 ) -> tuple[ChatSession, Message]:
@@ -255,6 +321,7 @@ def _require_session(
 async def _stateless_extras(
     *,
     payload: ChatRequest,
+    search_question: str,
     redis: redis_async.Redis,
     embeddings: EmbeddingProvider,
     answer: str,
@@ -282,7 +349,7 @@ async def _stateless_extras(
         chunks_count=chunks_count, max_similarity=max_similarity, llm_answer=answer
     )
     embedding = (
-        await embed_gap_question(payload.question, embeddings) if gap_flag else None
+        await embed_gap_question(search_question, embeddings) if gap_flag else None
     )
     hourly_limit, daily_limit = _token_budget_limits(get_settings(), payload)
     metrics = ChatMetrics(
@@ -435,6 +502,9 @@ async def messages(
         request=request, payload=payload, redis=redis, llm=llm
     )
 
+    # ASIST-07: en paralelo con la moderación, para no sumar espera.
+    context_task = _start_contextualize(payload, llm)
+
     # ----- Moderación de contenido — antes de cualquier escritura o gasto de
     # tokens (retrieval/LLM). Ver app/shared/moderation.py. -----
     moderation = await moderate_text(
@@ -466,6 +536,7 @@ async def messages(
             actual_tokens=moderation.tokens_used,
         )
     if not moderation.allowed:
+        await _charge_tokens(payload, redis, await _cancel_contextualize(context_task))
         log_moderation_block(
             endpoint="chat.messages",
             course_id=payload.course_id,
@@ -496,6 +567,11 @@ async def messages(
             status_code=status.HTTP_400_BAD_REQUEST, detail=moderation.blocked_message
         )
 
+    standalone_question = await _finish_contextualize(
+        task=context_task, payload=payload, llm=llm, redis=redis
+    )
+    search_question = standalone_question or payload.question
+
     # DATA-04: con `history` la conversación vive en Moodle y acá no se guarda nada.
     stateless = payload.stateless
     session: Optional[ChatSession] = None
@@ -524,7 +600,7 @@ async def messages(
 
     try:
         retrieved_chunks = await retrieve_context(
-            question=payload.question,
+            question=search_question,
             course_id=payload.course_id,
             course_ids=payload.course_ids,
             visible_cmids=visible_cmids,
@@ -651,6 +727,7 @@ async def messages(
         )
         extras = await _stateless_extras(
             payload=payload,
+            search_question=search_question,
             redis=redis,
             embeddings=embeddings,
             answer=result.text,
@@ -687,6 +764,7 @@ async def messages(
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
             total_tokens=result.total_tokens,
+            standalone_question=standalone_question,
             **extras,
         )
 
@@ -833,6 +911,9 @@ async def messages_stream(
         request=request, payload=payload, redis=redis, llm=llm
     )
 
+    # ASIST-07: en paralelo con la moderación, para no sumar espera.
+    context_task = _start_contextualize(payload, llm)
+
     # ----- Moderación de contenido — antes de abrir el stream (que ya
     # implica costo de RAG/LLM). Ver app/shared/moderation.py. -----
     moderation = await moderate_text(
@@ -859,6 +940,7 @@ async def messages_stream(
             actual_tokens=moderation.tokens_used,
         )
     if not moderation.allowed:
+        await _charge_tokens(payload, redis, await _cancel_contextualize(context_task))
         log_moderation_block(
             endpoint="chat.stream",
             course_id=payload.course_id,
@@ -888,6 +970,11 @@ async def messages_stream(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=moderation.blocked_message
         )
+
+    standalone_question = await _finish_contextualize(
+        task=context_task, payload=payload, llm=llm, redis=redis
+    )
+    search_question = standalone_question or payload.question
 
     is_multicourse = bool(payload.course_ids and len(payload.course_ids) > 1)
     course_names_int: dict[int, str] = {}
@@ -920,7 +1007,7 @@ async def messages_stream(
                 # Retrieval RAG (tolera fallos como el endpoint sync).
                 try:
                     retrieved_chunks = await retrieve_context(
-                        question=payload.question,
+                        question=search_question,
                         course_id=payload.course_id,
                         course_ids=payload.course_ids,
                         visible_cmids=visible_cmids,
@@ -1115,6 +1202,7 @@ async def messages_stream(
                 if stateless:
                     extras = await _stateless_extras(
                         payload=payload,
+                        search_question=search_question,
                         redis=redis,
                         embeddings=embeddings,
                         answer=full_text,
@@ -1156,6 +1244,7 @@ async def messages_stream(
                         "gap": extras["gap"].model_dump(),
                         "budget": extras["budget"],
                         "usage": extras["usage"],
+                        "standalone_question": standalone_question,
                     }
                     yield (
                         "data: " + json.dumps(done_payload, ensure_ascii=False) + "\n\n"
