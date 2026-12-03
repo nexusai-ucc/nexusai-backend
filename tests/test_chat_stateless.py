@@ -419,7 +419,8 @@ def _charged(mock_redis) -> dict[str, int]:
 async def test_followup_searches_with_the_standalone_question(
     client, mock_llm, mock_embeddings
 ):
-    """La búsqueda y el gap usan la pregunta completa; el LLM, la original."""
+    """La búsqueda y el gap usan la pregunta completa. El LLM recibe el mensaje
+    original y, en el system prompt, la interpretación."""
     mock_llm.chat_completion.side_effect = _replies(_answer(), context=_rewritten())
     retrieve = AsyncMock(return_value=[])
     with patch("app.chat.router.retrieve_context", new=retrieve):
@@ -430,7 +431,8 @@ async def test_followup_searches_with_the_standalone_question(
     assert body["standalone_question"] == _STANDALONE
     sent = mock_llm.chat_completion.await_args_list[-1].args[0]
     assert sent[-1]["content"].startswith("explicamelo mejor")
-    assert all(_STANDALONE not in m["content"] for m in sent)
+    assert _STANDALONE in sent[0]["content"]
+    assert all(_STANDALONE not in m["content"] for m in sent[1:])
 
 
 async def test_failed_rewrite_searches_with_the_original_message(client, mock_llm):
