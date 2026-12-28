@@ -116,6 +116,7 @@ def mock_redis():
     redis_mock = MagicMock()
     redis_mock.pipeline.return_value = pipe
     redis_mock.mget = AsyncMock(return_value=[b"300", None])
+    redis_mock.get = AsyncMock(return_value=b"4")
     redis_mock.decrby = AsyncMock()
     return redis_mock
 
@@ -169,6 +170,11 @@ async def test_stateless_messages_saves_nothing_and_returns_what_moodle_stores(
         "resets_in_sec": body["budget"]["hourly"]["resets_in_sec"],
     }
     assert body["budget"]["daily"]["limit"] == 20000
+    # DEF-12: también las consultas del día, que tienen su propio tope.
+    assert body["budget"]["requests"]["used"] == 4
+    assert body["budget"]["requests"]["remaining"] == (
+        body["budget"]["requests"]["limit"] - 4
+    )
     # Nada guardado en la base del backend. (El único commit es el que libera
     # la conexión antes del LLM, DEF-09: no escribe nada porque no hay add.)
     mock_db.add.assert_not_called()
@@ -265,6 +271,7 @@ async def test_stateless_stream_puts_everything_in_done(
     assert done["gap"]["is_gap"] is True
     assert done["gap"]["embedding"] == [0.25] * 4
     assert done["budget"]["daily"]["limit"] == 20000
+    assert done["budget"]["requests"]["used"] == 4
     assert isinstance(done["usage"], list)
     # Nada guardado (el commit que libera la conexión antes del LLM, DEF-09,
     # no escribe nada porque no hay add).

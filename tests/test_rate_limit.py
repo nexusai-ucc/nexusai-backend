@@ -22,7 +22,7 @@ from __future__ import annotations
 import pytest
 from fastapi import HTTPException
 
-from app.shared.rate_limit import check_rate_limit
+from app.shared.rate_limit import check_rate_limit, daily_requests_status
 
 DAY = 86400
 MINUTE = 60
@@ -63,6 +63,10 @@ class FakeRedis:
 
     def pipeline(self):
         return _FakePipeline(self.store)
+
+    async def get(self, key: str):
+        value = self.store.get(key)
+        return None if value is None else str(value).encode()
 
 
 @pytest.fixture
@@ -288,3 +292,54 @@ async def test_limit_message_stays_spanish_by_default(
         )
 
     assert "Alcanzaste tu límite de 1 consultas" in exc_info.value.detail["message"]
+
+
+# daily_requests_status (DEF-12): el contador del widget también mira este tope.
+
+
+async def test_def12_daily_status_counts_without_adding_a_query(
+    fake_redis_counter: FakeRedis,
+) -> None:
+    for _ in range(3):
+        await check_rate_limit(
+            7, fake_redis_counter, limit=50, window_sec=DAY, scope="daily"
+        )
+
+    first = await daily_requests_status(7, fake_redis_counter, limit=50)
+    second = await daily_requests_status(7, fake_redis_counter, limit=50)
+
+    assert first["limit"] == 50
+    assert first["used"] == 3
+    assert first["remaining"] == 47
+    assert 0 < first["resets_in_sec"] <= DAY
+    assert second["used"] == 3
+
+
+async def test_def12_daily_status_starts_at_zero(
+    fake_redis_counter: FakeRedis,
+) -> None:
+    status = await daily_requests_status(7, fake_redis_counter, limit=50)
+    assert (status["used"], status["remaining"]) == (0, 50)
+
+
+async def test_def12_daily_status_does_not_go_past_the_limit(
+    fake_redis_counter: FakeRedis,
+) -> None:
+    """Los pedidos rechazados también suman en Redis: no deben verse como uso."""
+    for _ in range(4):
+        try:
+            await check_rate_limit(
+                7, fake_redis_counter, limit=2, window_sec=DAY, scope="daily"
+            )
+        except HTTPException:
+            pass
+    status = await daily_requests_status(7, fake_redis_counter, limit=2)
+    assert (status["used"], status["remaining"]) == (2, 0)
+
+
+async def test_def12_daily_status_is_none_when_redis_fails() -> None:
+    class BrokenRedis:
+        async def get(self, key: str):
+            raise ConnectionError("redis caído")
+
+    assert await daily_requests_status(7, BrokenRedis(), limit=50) is None
