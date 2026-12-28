@@ -23,6 +23,11 @@ _MESSAGES_EN = {
 }
 
 
+def _bucket_key(user_id: int, window_sec: int) -> str:
+    bucket = int(time.time()) // window_sec
+    return f"nexusai:ratelimit:{window_sec}:{user_id}:{bucket}"
+
+
 async def check_rate_limit(
     user_id: int,
     redis: redis_async.Redis,
@@ -61,8 +66,7 @@ async def check_rate_limit(
             para armar un mensaje de error distinguible por el frontend. No
             afecta el cálculo de la key — eso ya lo hace `window_sec`.
     """
-    bucket = int(time.time()) // window_sec
-    key = f"nexusai:ratelimit:{window_sec}:{user_id}:{bucket}"
+    key = _bucket_key(user_id, window_sec)
 
     # INCR + EXPIRE en pipeline: casi atómico y O(1).
     # TTL con buffer (+10s) para que la key no expire antes de que termine la ventana.
@@ -103,3 +107,30 @@ async def check_rate_limit(
             },
             headers={"Retry-After": str(retry_after)},
         )
+
+
+async def daily_requests_status(
+    user_id: int, redis: redis_async.Redis, limit: int
+) -> dict | None:
+    """Cuántas consultas del día usó y le quedan al usuario, sin sumar una (DEF-12).
+
+    Moodle lo muestra en el contador del widget junto con el presupuesto de
+    tokens. Los pedidos rechazados también suman en Redis, por eso `used` se
+    corta en el límite. None si Redis no responde: el plugin lo estima.
+    """
+    window_sec = 86400
+    try:
+        raw = await redis.get(_bucket_key(user_id, window_sec))
+    except Exception:
+        logger.error(
+            "No se pudieron leer las consultas del día (Redis no disponible): user_id=%s",
+            user_id,
+        )
+        return None
+    used = min(int(raw or 0), limit)
+    return {
+        "limit": limit,
+        "used": used,
+        "remaining": limit - used,
+        "resets_in_sec": window_sec - (int(time.time()) % window_sec),
+    }

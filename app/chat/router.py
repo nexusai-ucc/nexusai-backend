@@ -76,7 +76,7 @@ from app.shared.error_monitoring import (
     record_moderation_failure_and_maybe_alert,
 )
 from app.shared.moderation import MODERATION_HEADER, moderate_text
-from app.shared.rate_limit import check_rate_limit
+from app.shared.rate_limit import check_rate_limit, daily_requests_status
 from app.shared.visibility import enforce_visible_cmids
 from app.shared.usage_ledger import collected_calls
 from app.shared.token_budget import (
@@ -366,7 +366,18 @@ async def _stateless_extras(
     embedding = (
         await embed_gap_question(search_question, embeddings) if gap_flag else None
     )
-    hourly_limit, daily_limit = _token_budget_limits(get_settings(), payload)
+    settings = get_settings()
+    hourly_limit, daily_limit = _token_budget_limits(settings, payload)
+    budget = await budget_status(
+        payload.user_id, payload.is_teacher, redis, hourly_limit, daily_limit
+    )
+    if budget is not None:
+        # DEF-12: el tope de consultas por día corta aunque queden tokens.
+        requests = await daily_requests_status(
+            payload.user_id, redis, settings.rate_limit_per_user_daily
+        )
+        if requests is not None:
+            budget["requests"] = requests
     metrics = ChatMetrics(
         latency_ms=latency_ms,
         prompt_tokens=prompt_tokens,
@@ -390,9 +401,7 @@ async def _stateless_extras(
     return {
         "metrics": metrics,
         "gap": gap,
-        "budget": await budget_status(
-            payload.user_id, payload.is_teacher, redis, hourly_limit, daily_limit
-        ),
+        "budget": budget,
         "usage": collected_calls(),
     }
 
